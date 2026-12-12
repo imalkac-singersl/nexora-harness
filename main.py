@@ -4,14 +4,19 @@ Run it with:  uv run main.py   → http://localhost:8000 (docs at /docs)
 
 import boto3
 import uvicorn
-from fastapi import FastAPI
+from botocore.exceptions import ClientError
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-import json
 
 app = FastAPI(title="Nexora Harness")
 region_name_const = "ap-southeast-1"
-nova_lite_model_id = "global.amazon.nova-2-lite-v1:0"
+
+ALLOWED_MODEL_IDS = {
+    "global.amazon.nova-2-lite-v1:0",
+    "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+    "global.openai.gpt-5.6-luna",
+}
 
 app.add_middleware(
     CORSMiddleware,
@@ -23,6 +28,7 @@ app.add_middleware(
 
 class ChatRequest(BaseModel):
     message: str
+    model_id: str | None = None
 
 
 class ChatResponse(BaseModel):
@@ -32,20 +38,27 @@ class ChatResponse(BaseModel):
 client = boto3.client("bedrock-runtime", region_name=region_name_const)
 
 
-def sendReq2LLM(input: str, model_id: str):
+def sendReq2LLM(input: str, model_id: str) -> str:
     response = client.converse(
         modelId=model_id,
         messages=[{"role": "user", "content": [{"text": input}]}],
     )
-    # print(json.dumps(response, indent=4))
-    # print(response["output"]["message"]["content"][0]["text"])
-    return response["output"]["message"]["content"][0]["text"]
+    blocks = response["output"]["message"]["content"]
+    # Reasoning models may lead with a reasoningContent block, so keep only text blocks.
+    return "".join(b["text"] for b in blocks if "text" in b)
 
 
 @app.post("/api/chat")
 def chat(request: ChatRequest) -> ChatResponse:
-    response = sendReq2LLM(request.message, nova_lite_model_id)
-    return ChatResponse(reply=f"{response}")
+    model_id = request.model_id
+
+    if model_id not in ALLOWED_MODEL_IDS:
+        raise HTTPException(status_code=400, detail=f"Unsupported model_id: {model_id}")
+    try:
+        reply = sendReq2LLM(request.message, model_id)
+    except ClientError as e:  # e.g. AccessDenied if the model isn't enabled
+        raise HTTPException(status_code=502, detail=e.response["Error"]["Message"])
+    return ChatResponse(reply=reply)
 
 
 if __name__ == "__main__":
